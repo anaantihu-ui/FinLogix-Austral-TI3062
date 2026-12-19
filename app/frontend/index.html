@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="es-CL">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LogixPortal | FinLogix Austral SpA</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#081c2d;color:#f3fbff;font:1rem/1.55 system-ui}
+main{max-width:58rem;margin:auto;padding:7vh 6vw}header,footer{color:#9fbace}
+header b{display:inline-block;background:#71ebcb;color:#082338;padding:.4rem .7rem;border-radius:.5rem;margin-right:.6rem}
+h1{font-size:clamp(2.6rem,9vw,5.5rem);letter-spacing:-.055em;margin:10vh 0 0;line-height:1.1}
+span,a{color:#71ebcb}p{color:#c4d6e3}section{background:#112d42;border-radius:1rem;padding:1.5rem;margin:2rem 0}
+h2{font-size:1.15rem;margin:0}code{overflow-wrap:anywhere}footer{font-size:.85rem}
+</style>
+<main>
+<header><b>FL</b> FinLogix Austral SpA</header>
+<h1>Logix<span>Portal</span></h1>
+<p>Consulta el estado de LogixPay-API y revisa las rutas de acceso a tus liquidaciones.</p>
+<section><h2>LogixPay-API</h2>
+<p><a href="/health">Comprobar estado del servicio ↗</a></p>
+<p><code>POST /api/v1/auth/login</code><br>Iniciar sesión para obtener un token.</p>
+<code>GET /api/v1/liquidaciones</code><br>Requiere autorización Bearer.</section>
+<footer>TI3062 · Unidad 4 · Entorno académico con datos ficticios</footer>
+</main>
+</html>

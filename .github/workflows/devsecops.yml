@@ -1,0 +1,170 @@
+name: FinLogix DevSecOps
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      prueba_bloqueo:
+        description: 'Prueba 1 - insertar marcador ficticio temporal para Gitleaks'
+        type: boolean
+        default: false
+      desplegar:
+        description: 'Desplegar en AWS desde main (genera costos)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  secrets_scan:
+    name: Gate 1 - Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Revisar historial completo
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 git --redact --verbose --log-opts="--all" .
+      - name: Prueba 1 - generar archivo temporal
+        if: inputs.prueba_bloqueo
+        run: printf '%s%s\n' FINLOGIX_ DEMO_12345678 > prueba-ti3062.txt
+      - name: Escanear archivos y bloquear ante hallazgos
+        run: |
+          cat > "$RUNNER_TEMP/rules.toml" <<'RULES'
+          [extend]
+          useDefault = true
+          [[rules]]
+          id = "finlogix-ti3062"
+          description = "Marcador ficticio de la Prueba 1"
+          regex = '''FINLOGIX_DEMO_[0-9]{8}'''
+          RULES
+          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/rules.toml:/rules.toml:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 dir --config /rules.toml --redact --verbose --exit-code 1 /repo
+  iac:
+    name: Gate 2 - cfn-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validar CloudFormation
+        run: |
+          python -m pip install cfn-lint==1.64.0
+          cfn-lint -r us-east-1 -t infra/template.yaml
+          echo "Plantilla valida en us-east-1"
+  images:
+    name: Gate 3 - Docker y Trivy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Construir ambas imagenes
+        run: |
+          docker build --pull -t logixportal:ci app/frontend
+          docker build --pull -t logixpay-api:ci app/backend
+      - name: Verificar UID, health, login y liquidaciones
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LOGIN_USER=$(openssl rand -hex 8)
+          export LOGIN_PASSWORD=$(openssl rand -hex 24)
+          export SIGNING_KEY=$(openssl rand -hex 32)
+          opts=(--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges)
+          trap 'docker rm -f web api >/dev/null 2>&1 || true' EXIT
+          docker run -d --name web "${opts[@]}" -p 127.0.0.1:8080:8080 logixportal:ci
+          docker run -d --name api "${opts[@]}" -p 127.0.0.1:8000:8000 \
+            -e LOGIN_USER -e LOGIN_PASSWORD -e SIGNING_KEY logixpay-api:ci
+          for name in web api; do
+            uid=$(docker exec "$name" id -u)
+            echo "$name UID=$uid"
+            test "$uid" -gt 0
+          done
+          curl -fsS --retry 8 --retry-connrefused --retry-all-errors http://127.0.0.1:8080/ | grep -q LogixPortal
+          base=http://127.0.0.1:8000
+          curl -fsS --retry 8 --retry-all-errors "$base/health" | jq -e '.status=="ok"'
+          url="$base/api/v1/liquidaciones"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url")" = 401
+          token=$(jq -n '{username:env.LOGIN_USER,password:env.LOGIN_PASSWORD}' | \
+            curl -fsS --json @- "$base/api/v1/auth/login" | jq -er .access_token)
+          curl -fsS -H "Authorization: Bearer $token" "$url" | jq -e '.liquidaciones | length > 0'
+          echo "Portal 200 | health 200 | login 200 | liquidaciones 401 sin token y 200 con token"
+      - name: Trivy CRITICAL - ambas imagenes
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          mkdir -p "$RUNNER_TEMP/scans"
+          cd "$RUNNER_TEMP/scans"
+          for img in logixportal logixpay-api; do
+            echo "Analizando $img"
+            docker save -o "$img.tar" "$img:ci"
+            docker run --rm -v "$PWD:/images:ro" -v trivy-cache:/root/.cache/trivy \
+              ghcr.io/aquasecurity/trivy:0.70.0 image --input "/images/$img.tar" \
+              --scanners vuln --severity CRITICAL --exit-code 1 --no-progress || rc=1
+          done
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: inputs.desplegar && github.ref == 'refs/heads/main' && !inputs.prueba_bloqueo
+        with:
+          name: imagenes
+          path: ${{ runner.temp }}/scans/*.tar
+          retention-days: 1
+  approval:
+    name: Autorizacion de despliegue
+    needs: [secrets_scan, iac, images]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Tres controles aprobados. Este paso no crea recursos AWS."
+  deploy:
+    name: Despliegue AWS
+    needs: approval
+    if: github.event_name == 'workflow_dispatch' && inputs.desplegar && !inputs.prueba_bloqueo && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: aws
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: imagenes
+          path: images
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Verificar SSM, publicar en ECR y desplegar
+        env:
+          CERT: ${{ vars.ACM_CERT_ARN }}
+        run: |
+          set -euo pipefail
+          test -n "$CERT"
+          for param in user password signing; do
+            test "$(aws ssm get-parameter --name "/finlogix/$param" --query Parameter.Type --output text)" = SecureString
+          done
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.us-east-1.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          for img in logixportal logixpay-api; do
+            docker load -i "images/$img.tar"
+            docker tag "$img:ci" "$registry/$img:$GITHUB_SHA"
+            docker push "$registry/$img:$GITHUB_SHA"
+          done
+          aws cloudformation deploy --stack-name finlogix-ti3062 --template-file infra/template.yaml \
+            --capabilities CAPABILITY_IAM --parameter-overrides ImageTag="$GITHUB_SHA" CertificateArn="$CERT" \
+            --no-fail-on-empty-changeset
+          for group in WebGroup ApiGroup; do
+            arn=$(aws cloudformation describe-stacks --stack-name finlogix-ti3062 \
+              --query "Stacks[0].Outputs[?OutputKey=='$group'].OutputValue | [0]" --output text)
+            aws elbv2 wait target-in-service --target-group-arn "$arn"
+            test "$(aws elbv2 describe-target-health --target-group-arn "$arn" --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text)" = 2
+          done

@@ -1,0 +1,298 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: FinLogix Austral SpA - TI3062 - us-east-1
+Parameters:
+  ZoneA:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1a
+    AllowedValues: [us-east-1a]
+  ZoneB:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1b
+    AllowedValues: [us-east-1b]
+  CertificateArn:
+    Type: String
+    AllowedPattern: 'arn:aws:acm:us-east-1:[0-9]{12}:certificate/[a-f0-9-]+'
+  ImageTag:
+    Type: String
+    AllowedPattern: '[a-f0-9]{40}'
+  Ami:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  Attach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  Internet:
+    Type: AWS::EC2::Route
+    DependsOn: Attach
+    Properties: {RouteTableId: !Ref PublicRoutes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  Address:
+    Type: AWS::EC2::EIP
+    DependsOn: Attach
+    Properties: {Domain: vpc}
+  Nat:
+    Type: AWS::EC2::NatGateway
+    DependsOn: Internet
+    Properties: {AllocationId: !GetAtt Address.AllocationId, SubnetId: !Ref PublicA}
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  Outbound:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref PrivateRoutes, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat}
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref ZoneA
+      CidrBlock: 10.20.1.0/24
+      MapPublicIpOnLaunch: false
+  PublicALink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRoutes}
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref ZoneB
+      CidrBlock: 10.20.2.0/24
+      MapPublicIpOnLaunch: false
+  PublicBLink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRoutes}
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref ZoneA
+      CidrBlock: 10.20.3.0/24
+      MapPublicIpOnLaunch: false
+  PrivateALink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateA, RouteTableId: !Ref PrivateRoutes}
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref ZoneB
+      CidrBlock: 10.20.4.0/24
+      MapPublicIpOnLaunch: false
+  PrivateBLink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateB, RouteTableId: !Ref PrivateRoutes}
+  NodeSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS for packages, SSM and ECR
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  AlbSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTPS only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, DestinationSecurityGroupId: !Ref NodeSG}
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, DestinationSecurityGroupId: !Ref NodeSG}
+  WebIn:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref NodeSG, SourceSecurityGroupId: !Ref AlbSG, IpProtocol: tcp, FromPort: 8080, ToPort: 8080}
+  ApiIn:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref NodeSG, SourceSecurityGroupId: !Ref AlbSG, IpProtocol: tcp, FromPort: 8000, ToPort: 8000}
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PullAndRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource:
+                  - !Sub 'arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/finlogix/user'
+                  - !Sub 'arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/finlogix/password'
+                  - !Sub 'arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/finlogix/signing'
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource:
+                  - !Sub 'arn:aws:ecr:us-east-1:${AWS::AccountId}:repository/logixportal'
+                  - !Sub 'arn:aws:ecr:us-east-1:${AWS::AccountId}:repository/logixpay-api'
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref Role]}
+  Launch:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref Ami
+        InstanceType: t3.micro
+        IamInstanceProfile: {Arn: !GetAtt Profile.Arn}
+        SecurityGroupIds: [!Ref NodeSG]
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {Encrypted: true, VolumeType: gp3, VolumeSize: 12, DeleteOnTermination: true}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            export AWS_DEFAULT_REGION=us-east-1
+            dnf install -y docker
+            systemctl enable --now docker
+            registry=${AWS::AccountId}.dkr.ecr.us-east-1.amazonaws.com
+            aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+            docker pull "$registry/logixportal:${ImageTag}"
+            docker pull "$registry/logixpay-api:${ImageTag}"
+            docker logout "$registry"
+            fetch() {
+              aws ssm get-parameter --name "/finlogix/$1" --with-decryption --query Parameter.Value --output text
+            }
+            LOGIN_USER=$(fetch user)
+            LOGIN_PASSWORD=$(fetch password)
+            SIGNING_KEY=$(fetch signing)
+            export LOGIN_USER LOGIN_PASSWORD SIGNING_KEY
+            docker run -d --restart always --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -p 8080:8080 "$registry/logixportal:${ImageTag}"
+            docker run -d --restart always --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -e LOGIN_USER -e LOGIN_PASSWORD -e SIGNING_KEY -p 8000:8000 "$registry/logixpay-api:${ImageTag}"
+  NodeA:
+    Type: AWS::EC2::Instance
+    DependsOn: [Outbound, PrivateALink, PublicALink]
+    Properties:
+      SubnetId: !Ref PrivateA
+      LaunchTemplate: {LaunchTemplateId: !Ref Launch, Version: !GetAtt Launch.LatestVersionNumber}
+      Tags: [{Key: Name, Value: !Sub 'FinLogix-A-${ImageTag}'}]
+  NodeB:
+    Type: AWS::EC2::Instance
+    DependsOn: [Outbound, PrivateBLink, PublicALink]
+    Properties:
+      SubnetId: !Ref PrivateB
+      LaunchTemplate: {LaunchTemplateId: !Ref Launch, Version: !GetAtt Launch.LatestVersionNumber}
+      Tags: [{Key: Name, Value: !Sub 'FinLogix-B-${ImageTag}'}]
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: Internet
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicA, !Ref PublicB]
+      SecurityGroups: [!Ref AlbSG]
+      LoadBalancerAttributes:
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true'}
+  WebTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /
+      Targets: [{Id: !Ref NodeA}, {Id: !Ref NodeB}]
+  ApiTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+      Targets: [{Id: !Ref NodeA}, {Id: !Ref NodeB}]
+  Https:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref CertificateArn}]
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref WebTargets}]
+  ApiRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Https
+      Priority: 1
+      Conditions:
+        - Field: path-pattern
+          Values: ['/api/*', '/health']
+      Actions: [{Type: forward, TargetGroupArn: !Ref ApiTargets}]
+  Audit:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+  AuditPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Audit
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Audit.Arn, !Sub '${Audit.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          - Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt Audit.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:aws:cloudtrail:us-east-1:${AWS::AccountId}:trail/finlogix-ti3062'
+          - Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub '${Audit.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceArn: !Sub 'arn:aws:cloudtrail:us-east-1:${AWS::AccountId}:trail/finlogix-ti3062'
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: AuditPolicy
+    Properties:
+      TrailName: finlogix-ti3062
+      S3BucketName: !Ref Audit
+      IsLogging: true
+      EnableLogFileValidation: true
+      IncludeGlobalServiceEvents: true
+      IsMultiRegionTrail: true
+Outputs:
+  AlbDns:
+    Value: !GetAtt Alb.DNSName
+  AuditBucket:
+    Value: !Ref Audit
+  WebGroup:
+    Value: !Ref WebTargets
+  ApiGroup:
+    Value: !Ref ApiTargets
